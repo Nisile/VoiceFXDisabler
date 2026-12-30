@@ -1,0 +1,9 @@
+{
+  "name": "VoiceFXDisabler",
+  "version_number": "1.0.0",
+  "website_url": "https://github.com/Nisile/VoiceFXDisabler",
+  "description": "Toggle voice effects (pitch, distortion, stutter, hear-self) on/off with a keybind. F10 by default.",
+  "dependencies": [
+    "BepInEx-BepInExPack-5.4.2305"
+  ]
+}
