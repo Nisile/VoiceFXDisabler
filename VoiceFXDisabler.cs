@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -7,7 +8,7 @@ using UnityEngine;
 
 namespace VoiceFxDisabler;
 
-[BepInPlugin("Nisile.VoiceFxDisabler", "VoiceFxDisabler", "1.0.0")]
+[BepInPlugin("Nisile.VoiceFxDisabler", "VoiceFxDisabler", "1.0.1")]
 public class VoiceFxDisablerPlugin : BaseUnityPlugin
 {
     internal static VoiceFxDisablerPlugin Instance { get; private set; } = null!;
@@ -39,7 +40,20 @@ public class VoiceFxDisablerPlugin : BaseUnityPlugin
             "Отключать эффекты голоса при запуске (false = Voice FX ON)").Value;
 
         CachedReflection.Init();
-        Harmony.CreateAndPatchAll(typeof(VoiceFxDisablerPlugin), Info.Metadata.GUID);
+
+        // PatchAll(assembly) scans every type in the mod assembly for [HarmonyPatch],
+        // including VoiceFxDisablerPatches. PatchAll(typeof(VoiceFxDisablerPlugin)) would only
+        // scan the plugin class itself and silently apply nothing.
+        var harmony = new Harmony(Info.Metadata.GUID);
+        try
+        {
+            harmony.PatchAll(Assembly.GetExecutingAssembly());
+            PatchOptionalVoiceMute(harmony);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError($"[VoiceFxDisabler] PatchAll failed: {ex.Message}");
+        }
 
         var overlayObj = new GameObject("VoiceFxHudOverlay");
         UnityEngine.Object.DontDestroyOnLoad(overlayObj);
@@ -77,6 +91,15 @@ public class VoiceFxDisablerPlugin : BaseUnityPlugin
             {
                 vc.OverridePitchCancel();
 
+                // Finish the pitch restore immediately instead of letting it lerp back.
+                if (CachedReflection.PitchLerpRef != null)
+                    CachedReflection.PitchLerpRef(vc) = 0f;
+
+                // Instruments (harmonica, pan flute, mouth harp, ocarina) mute the voice via
+                // OverrideVolumeMute; drop the active mute timer so the voice comes back at once.
+                if (CachedReflection.VolumeMuteTimerRef != null)
+                    CachedReflection.VolumeMuteTimerRef(vc) = 0f;
+
                 if (CachedReflection.VoiceDistortionTimerRef != null)
                     CachedReflection.VoiceDistortionTimerRef(vc) = 0f;
                 if (CachedReflection.DistortedOverrideActiveRef != null)
@@ -101,6 +124,24 @@ public class VoiceFxDisablerPlugin : BaseUnityPlugin
         }
     }
 
+    // PlayerVoiceChat.OverrideVolumeMute exists in current game builds (used by ValuableMusicInstrument:
+    // harmonica, pan flute, mouth harp, ocarina) but is missing from older reference assemblies such as
+    // R.E.P.O.GameLibs.Steam 0.4.4, so it is resolved by name instead of being referenced directly.
+    private static void PatchOptionalVoiceMute(Harmony harmony)
+    {
+        var volumeMute = AccessTools.Method(typeof(PlayerVoiceChat), "OverrideVolumeMute");
+        if (volumeMute == null)
+        {
+            Logger.LogWarning("[VoiceFxDisabler] PlayerVoiceChat.OverrideVolumeMute not found; instrument mute will not be disabled.");
+            return;
+        }
+
+        harmony.Patch(volumeMute, prefix: new HarmonyMethod(
+            typeof(VoiceFxDisablerPatches),
+            nameof(VoiceFxDisablerPatches.OverrideVolumeMutePrefix)));
+        Logger.LogInfo("[VoiceFxDisabler] Patched PlayerVoiceChat.OverrideVolumeMute.");
+    }
+
     internal static void LogReflectionWarning(string message)
     {
         if (Instance != null && Logger != null)
@@ -116,6 +157,8 @@ internal static class CachedReflection
     internal static AccessTools.FieldRef<PlayerVoiceChat, float>? VolumeStutterTimerRef;
     internal static AccessTools.FieldRef<PlayerVoiceChat, float>? VolumeStutterCurrentRef;
     internal static AccessTools.FieldRef<PlayerVoiceChat, float>? OverrideHearSelfTimerRef;
+    internal static AccessTools.FieldRef<PlayerVoiceChat, float>? PitchLerpRef;
+    internal static AccessTools.FieldRef<PlayerVoiceChat, float>? VolumeMuteTimerRef;
 
     internal static void Init()
     {
@@ -125,6 +168,8 @@ internal static class CachedReflection
         VolumeStutterTimerRef = TryBind<float>("overrideVolumeStutterTimer");
         VolumeStutterCurrentRef = TryBind<float>("overrideVolumeStutterCurrent");
         OverrideHearSelfTimerRef = TryBind<float>("overrideHearSelfTimer");
+        PitchLerpRef = TryBind<float>("overridePitchLerp");
+        VolumeMuteTimerRef = TryBind<float>("overrideVolumeMuteTimer");
     }
 
     private static AccessTools.FieldRef<PlayerVoiceChat, TField>? TryBind<TField>(string fieldName)
@@ -181,6 +226,15 @@ internal static class VoiceFxDisablerPatches
     [HarmonyPatch(typeof(PlayerVoiceChat), nameof(PlayerVoiceChat.OverrideVolumeStutter))]
     [HarmonyPrefix]
     private static bool OverrideVolumeStutterPrefix()
+    {
+        return !VoiceFxDisablerPlugin.DisableVoiceEffects;
+    }
+
+    // ValuableMusicInstrument (harmonica, pan flute, mouth harp, ocarina) calls OverrideVolumeMute
+    // every frame while the instrument is attached, which mutes the player's voice for other players.
+    // Applied manually from VoiceFxDisablerPlugin.PatchOptionalVoiceMute (no attributes here, because
+    // the method is missing from older reference assemblies and PatchAll would fail on it).
+    internal static bool OverrideVolumeMutePrefix()
     {
         return !VoiceFxDisablerPlugin.DisableVoiceEffects;
     }
